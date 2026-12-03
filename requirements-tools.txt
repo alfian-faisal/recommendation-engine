@@ -1,0 +1,2 @@
+# Tools for docs/scripts (not needed by the app container)
+openpyxl==3.1.5

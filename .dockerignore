@@ -1,0 +1,6 @@
+# Jangan ikut dikirim ke build context Docker
+.venv/
+.git/
+**/__pycache__/
+roaminrabbit-data-poc/
+roaminrabbit-instagram-reel-pipeline-poc/

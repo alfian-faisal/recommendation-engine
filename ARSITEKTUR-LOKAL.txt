@@ -1,0 +1,106 @@
+ARSITEKTUR INFRA LOKAL (DEV) - recommendation-engine
+====================================================
+
+1. TUJUAN
+---------
+Meniru alur data production (Kafka -> S3 -> query engine) di laptop,
+supaya pipeline bisa dikembangkan dan dites tanpa akses ke AWS.
+Semua data yang dipakai di lokal adalah data dummy/sintetis.
+
+
+2. GAMBARAN UMUM
+----------------
+
+  Laptop (Windows) -> WSL2 (Ubuntu) -> Docker Desktop
+  VS Code terhubung ke container "app" lewat Dev Containers
+
+  +---------------------- Jaringan Docker: recommendation-engine_default ---------------------+
+  |                                                                                          |
+  |   +-----------------+   produce/consume   +-----------------+                            |
+  |   |      app        | ------------------> |     kafka       |  127.0.0.1:9094 (laptop)   |
+  |   | Python 3.12     |    kafka:9092       | Apache Kafka    |                            |
+  |   | + DuckDB        |                     | 3.9.0 (KRaft)   |                            |
+  |   | + Claude Code   |                     +-----------------+                            |
+  |   |                 |   tulis/baca S3     +-----------------+                            |
+  |   | /workspace      | ------------------> |     floci       |  127.0.0.1:4566 (laptop)   |
+  |   +-----------------+   floci:4566        | emulator S3/AWS |                            |
+  |                                           +-----------------+                            |
+  |                                                    ^                                     |
+  |                                           +-----------------+                            |
+  |                                           |    init-s3      |  sekali jalan, bikin       |
+  |                                           |    (aws-cli)    |  bucket lalu berhenti      |
+  |                                           +-----------------+                            |
+  +------------------------------------------------------------------------------------------+
+
+  Alur data:  Kafka (event masuk) -> S3/Floci (simpan Parquet) -> DuckDB (query)
+
+
+3. KOMPONEN
+-----------
+- kafka    : Message broker, 1 node, mode KRaft (tanpa Zookeeper).
+             Data disimpan di volume "kafka-data" (tetap ada walau container dibuat ulang).
+- floci    : Emulator AWS, dipakai untuk S3. Pengganti S3 di prod.
+             Data TIDAK permanen (hilang kalau container dibuat ulang).
+- init-s3  : Container sekali jalan untuk membuat bucket "raw-data" dan "curated".
+- app      : Tempat kode Python berjalan dan tempat VS Code "tinggal" (devcontainer).
+             Berisi DuckDB (pengganti Athena), boto3, confluent-kafka, pyarrow,
+             dan Claude Code CLI. Folder project di-mount ke /workspace.
+
+
+4. ALAMAT & PORT
+----------------
+                      Dari dalam container      Dari laptop (WSL/Windows)
+  Kafka               kafka:9092                localhost:9094
+  Floci (S3)          http://floci:4566         http://localhost:4566 (UI: /_floci/ui)
+
+  - Port hanya dibuka untuk 127.0.0.1 (tidak bisa diakses dari perangkat lain).
+  - Gotcha: dari dalam container JANGAN pakai "localhost" untuk Kafka/S3.
+
+
+5. FILE PENTING
+---------------
+  docker-compose.yml               Definisi semua service (kafka, floci, init-s3, app)
+  Dockerfile                       Image "app": Python 3.12 + Claude Code + library Python
+  requirements.txt                 Library Python (versi dikunci)
+  .devcontainer/devcontainer.json  Konfigurasi VS Code Dev Containers
+  .dockerignore                    File yang tidak ikut dikirim ke build Docker
+  src/smoke_test.py                Tes end-to-end: Kafka -> S3 -> DuckDB
+
+
+6. CARA MENJALANKAN
+-------------------
+  Prasyarat: Docker Desktop menyala ("Engine running") SEBELUM membuka VS Code.
+
+  Opsi A - VS Code:
+    1. Di terminal WSL:  cd ~/projects/recommendation-engine && code .
+    2. Ctrl+Shift+P -> "Dev Containers: Reopen in Container"
+    3. Di terminal VS Code:  python src/smoke_test.py
+
+  Opsi B - terminal saja:
+    docker compose up -d
+    docker compose exec app python src/smoke_test.py
+
+  Hasil sukses:  "Semua komponen tersambung: Kafka -> Floci S3 -> DuckDB"
+
+
+7. LOKAL vs PRODUCTION
+----------------------
+  Lokal                         Production (AWS)
+  Kafka (container)        ->   Kafka / MSK
+  Floci (emulator S3)      ->   Amazon S3
+  DuckDB (embedded)        ->   Amazon Athena
+
+  Pindah ke AWS: hapus AWS_ENDPOINT_URL, ganti KAFKA_BOOTSTRAP_SERVERS dan
+  kredensial AWS ke yang asli (lewat env/secret, JANGAN di-commit).
+  Catatan: query DuckDB dan Athena mirip tapi tidak 100% sama (dialek SQL berbeda).
+
+
+8. CATATAN / TROUBLESHOOTING
+----------------------------
+  - Claude Code dipasang di Dockerfile (bukan lewat "features" devcontainer)
+    karena download feature dari ghcr.io sering timeout di jaringan kantor.
+  - pip memakai timeout 120 detik + retry karena jaringan lambat.
+  - Error "protocol not available" saat Reopen in Container:
+    Docker Desktop belum siap saat VS Code dibuka. Tutup VS Code, jalankan
+    "wsl --shutdown" di PowerShell, nyalakan Docker Desktop, lalu buka VS Code lagi.
+  - Ubah Dockerfile/requirements.txt -> "Dev Containers: Rebuild Container".

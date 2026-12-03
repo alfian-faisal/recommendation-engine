@@ -1,0 +1,105 @@
+# Stack lokal: Kafka (OSS) + Floci (emulator S3/AWS) + app Python (DuckDB embedded)
+# Jalankan manual:  docker compose up -d
+# Atau otomatis lewat VS Code: "Dev Containers: Reopen in Container"
+
+services:
+  # ---------------------------------------------------------------
+  # Kafka resmi Apache, mode KRaft (tanpa Zookeeper), 1 node
+  # ---------------------------------------------------------------
+  kafka:
+    image: apache/kafka:3.9.0
+    container_name: kafka
+    ports:
+      - "127.0.0.1:9094:9094"   # hanya untuk akses dari laptop (host), tidak dibuka ke jaringan
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      # 3 listener: INTERNAL (antar-container), EXTERNAL (dari laptop), CONTROLLER (KRaft)
+      KAFKA_LISTENERS: INTERNAL://:9092,EXTERNAL://:9094,CONTROLLER://:9093
+      # INI gotcha-nya: container lain connect ke kafka:9092, laptop ke localhost:9094
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:9094
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      # Single node -> replication factor harus 1
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 15s
+
+  # ---------------------------------------------------------------
+  # Floci: emulator AWS (dipakai untuk S3)
+  # ---------------------------------------------------------------
+  floci:
+    image: floci/floci:latest   # sebaiknya pin ke versi tertentu kalau sudah stabil
+    container_name: floci
+    ports:
+      - "127.0.0.1:4566:4566"  # hanya dari laptop, tidak dibuka ke jaringan: http://localhost:4566 (UI: /_floci/ui)
+    environment:
+      FLOCI_DEFAULT_REGION: us-east-1
+
+  # ---------------------------------------------------------------
+  # Sekali jalan: bikin bucket S3 di Floci, lalu selesai
+  # ---------------------------------------------------------------
+  init-s3:
+    image: amazon/aws-cli:latest
+    depends_on:
+      floci:
+        condition: service_started
+    environment:
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_ENDPOINT_URL: http://floci:4566
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        for i in $$(seq 1 30); do
+          aws s3 ls > /dev/null 2>&1 && break
+          echo "Menunggu Floci siap..."; sleep 1
+        done
+        aws s3 mb s3://raw-data   || true
+        aws s3 mb s3://curated    || true
+        echo "Bucket siap:"; aws s3 ls
+    restart: "no"
+
+  # ---------------------------------------------------------------
+  # App Python kamu (tempat VS Code + Claude Code "tinggal")
+  # ---------------------------------------------------------------
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: app
+    command: sleep infinity     # biar container tetap hidup untuk devcontainer
+    working_dir: /workspace
+    volumes:
+      - .:/workspace:cached                 # kode di laptop = kode di container (edit langsung kepakai)
+      - claude-config:/root/.claude         # login Claude Code tetap tersimpan
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092   # BUKAN localhost
+      AWS_ENDPOINT_URL: http://floci:4566   # hapus variabel ini saat pindah ke AWS asli
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_DEFAULT_REGION: us-east-1
+      S3_BUCKET_RAW: raw-data
+      S3_BUCKET_CURATED: curated
+    depends_on:
+      kafka:
+        condition: service_healthy
+      init-s3:
+        condition: service_completed_successfully
+
+volumes:
+  kafka-data:
+  claude-config:

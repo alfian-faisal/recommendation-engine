@@ -1,0 +1,27 @@
+{
+  "name": "kafka-floci-duckdb",
+  "dockerComposeFile": "../docker-compose.yml",
+  "service": "app",
+  "workspaceFolder": "/workspace",
+
+  // Ikut nyalakan service lain saat container dibuka
+  "runServices": ["kafka", "floci", "init-s3", "app"],
+
+  // Saat VS Code ditutup, container dimatikan (bukan dihapus)
+  "shutdownAction": "stopCompose",
+
+  // Tidak memakai "features": Claude Code sudah dipasang di Dockerfile,
+  // supaya buka container tidak perlu download dari ghcr.io.
+
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "anthropic.claude-code",
+        "ms-python.python"
+      ]
+    }
+  }
+
+  // Catatan: env AWS & volume login Claude sudah diatur di docker-compose.yml,
+  // jadi tidak perlu "containerEnv" / "mounts" di sini (biar tidak dobel).
+}

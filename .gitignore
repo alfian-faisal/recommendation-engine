@@ -1,0 +1,27 @@
+# Python env & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+*.egg-info/
+
+# Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local tooling
+.claude/settings.local.json
+
+# Generated output
+roaminrabbit-instagram-reel-pipeline-poc/output/
+
+# OS / editor
+.DS_Store
+.idea/
