@@ -1,6 +1,7 @@
-# Jangan ikut dikirim ke build context Docker
-.venv/
-.git/
-**/__pycache__/
-roaminrabbit-data-poc/
-roaminrabbit-instagram-reel-pipeline-poc/
+# Whitelist: image "app" hanya butuh definisi dependency.
+# Kode di-mount saat runtime (.:/workspace), jadi tidak perlu (dan tidak boleh) ikut
+# dikirim ke build context: lebih cepat, dan .env/.venv/data tidak bocor ke image.
+*
+!pyproject.toml
+!uv.lock
+!infra/app/claude

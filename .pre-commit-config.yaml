@@ -1,0 +1,64 @@
+# Semua hook "local": tool diambil dari environment uv (versi dikunci di uv.lock),
+# jadi pre-commit tidak perlu clone repo hook dari GitHub (jaringan kantor lambat).
+#
+# Pasang sekali:   uv run pre-commit install
+# Jalankan manual: uv run pre-commit run --all-files
+default_install_hook_types: [pre-commit]
+
+repos:
+  - repo: local
+    hooks:
+      # --- Kebersihan file / keamanan ------------------------------------------
+      - id: detect-private-key
+        name: detect private key
+        entry: uv run --no-sync detect-private-key
+        language: system
+        types: [text]
+      - id: check-added-large-files
+        name: check added large files (>500 KB)
+        entry: uv run --no-sync check-added-large-files --maxkb=500
+        language: system
+      - id: check-merge-conflict
+        name: check merge conflict markers
+        entry: uv run --no-sync check-merge-conflict
+        language: system
+        types: [text]
+      - id: check-yaml
+        name: check yaml
+        entry: uv run --no-sync check-yaml
+        language: system
+        types: [yaml]
+      - id: check-toml
+        name: check toml
+        entry: uv run --no-sync check-toml
+        language: system
+        types: [toml]
+      - id: end-of-file-fixer
+        name: fix end of files
+        entry: uv run --no-sync end-of-file-fixer
+        language: system
+        types: [text]
+      - id: trailing-whitespace
+        name: trim trailing whitespace
+        entry: uv run --no-sync trailing-whitespace-fixer
+        language: system
+        types: [text]
+
+      # --- Python -------------------------------------------------------------
+      - id: ruff-check
+        name: ruff (lint)
+        entry: uv run --no-sync ruff check --fix --exit-non-zero-on-fix
+        language: system
+        types_or: [python, pyi]
+      - id: ruff-format
+        name: ruff (format)
+        entry: uv run --no-sync ruff format
+        language: system
+        types_or: [python, pyi]
+      - id: mypy
+        name: mypy (strict)
+        # Cek seluruh proyek (config di pyproject.toml), bukan per file
+        entry: uv run --no-sync mypy
+        language: system
+        types: [python]
+        pass_filenames: false

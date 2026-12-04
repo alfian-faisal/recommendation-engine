@@ -1,0 +1,101 @@
+[project]
+name = "recommendation-engine"
+version = "0.1.0"
+description = "Recommendation engine: telemetry -> medallion lake (Iceberg) -> personality predictor"
+requires-python = ">=3.12,<3.13"
+# Runtime: versi dikunci sesuai yang lolos smoke test (2026-12-02).
+# Lock lengkap (termasuk dependency transitif + hash) ada di uv.lock.
+dependencies = [
+    "duckdb==2.0.1",
+    "boto3==1.44.17",
+    "confluent-kafka==2.16.2",
+    "pyarrow==26.0.1",
+    # Klien Iceberg REST catalog; FileIO memakai pyarrow (S3) yang sudah ada, tanpa extras
+    "pyiceberg==0.12.0",
+]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.9",
+    "mypy>=1.15",
+    "pytest>=8.3",
+    "pre-commit>=4.0",
+    "pre-commit-hooks>=5.0",  # hook check-yaml dll. dari PyPI, tanpa clone GitHub
+]
+# Tools untuk docs/scripts (mis. scripts/build_event_registry.py)
+tools = [
+    "openpyxl==3.1.5",
+]
+
+[tool.uv]
+# Kode di src/ dipakai lewat PYTHONPATH (container: /workspace/src), tidak di-install
+# sebagai paket, supaya layer dependency di Docker tetap ter-cache saat kode berubah.
+package = false
+default-groups = ["dev", "tools"]
+
+# ------------------------------------------------------------------------------
+# Ruff (lint + format)
+# ------------------------------------------------------------------------------
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "scripts", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W",   # pycodestyle
+    "F",        # pyflakes
+    "I",        # isort
+    "B",        # bugbear
+    "UP",       # pyupgrade
+    "SIM",      # simplify
+    "C4",       # comprehensions
+    "S",        # bandit (security)
+    "RUF",      # ruff-specific
+]
+ignore = [
+    "E501",                        # panjang baris ditegakkan oleh `ruff format`; string panjang dibiarkan
+    "RUF001", "RUF002", "RUF003",  # karakter unicode (·, –, —) disengaja di teks/dokumen
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]           # assert wajar di test
+"src/smoke_test.py" = ["S101"]  # smoke test memakai assert sebagai pengecekan
+
+[tool.ruff.format]
+quote-style = "double"
+
+# ------------------------------------------------------------------------------
+# Mypy
+# ------------------------------------------------------------------------------
+[tool.mypy]
+python_version = "3.12"
+mypy_path = ["src", "scripts"]
+files = ["src", "scripts", "tests"]
+strict = true
+warn_unreachable = true
+pretty = true
+
+[[tool.mypy.overrides]]
+# Test lama (sebelum standar strict) boleh tanpa anotasi; isi fungsi tetap dicek.
+# Test baru WAJIB bertipe penuh: jangan tambahkan modul baru ke daftar ini.
+module = ["test_build_event_registry"]
+disallow_untyped_defs = false
+disallow_incomplete_defs = false
+disallow_untyped_calls = false
+
+[[tool.mypy.overrides]]
+# Library tanpa type hints lengkap
+module = ["pyarrow.*", "boto3.*", "botocore.*", "openpyxl.*", "confluent_kafka.*"]
+ignore_missing_imports = true
+
+# ------------------------------------------------------------------------------
+# Pytest
+# ------------------------------------------------------------------------------
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "scripts"]
+addopts = ["-ra", "--strict-markers", "--strict-config"]
+markers = [
+    "integration: butuh Kafka/Floci yang berjalan (dijalankan di dalam devcontainer)",
+]

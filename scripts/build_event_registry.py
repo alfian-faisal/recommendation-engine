@@ -14,6 +14,7 @@ Usage:
 Upload the resulting .xlsx to Google Drive and open it with Google Sheets
 (File > Import also works); filters, frozen headers and links are preserved.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -21,8 +22,13 @@ import html
 import re
 import sys
 from collections import Counter
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from openpyxl.worksheet.worksheet import Worksheet
 
 # --- Snapshot vocabulary -------------------------------------------------------------
 
@@ -67,6 +73,7 @@ ROWS_SUFFIX_RE = re.compile(r"\s*\(rows [^)]*\)\s*$")
 
 
 # --- Parsing -------------------------------------------------------------------------
+
 
 def normalize_cell(value: str) -> str:
     """Unescape HTML entities, drop code backticks, and map placeholder dashes to ''."""
@@ -126,7 +133,7 @@ def parse_tables(text: str) -> dict[str, list[dict[str, str]]]:
                         f"Row has {len(cells)} cells, expected {len(header)} "
                         f"in '{section}' (line {i + 1})"
                     )
-                rows.append(dict(zip(header, cells)))
+                rows.append(dict(zip(header, cells, strict=True)))
                 i += 1
             continue
         i += 1
@@ -162,20 +169,22 @@ def parse_evidence(cell: str) -> list[Evidence]:
         if kind not in EVIDENCE_RANK:
             raise ValueError(f"Unknown evidence kind: {kind!r}")
         product, platform = SOURCE_MAP[source]
-        items.append(Evidence(source, product, platform, m.group("location").strip(),
-                              m.group("url"), kind))
+        items.append(
+            Evidence(source, product, platform, m.group("location").strip(), m.group("url"), kind)
+        )
     if not items:
         raise ValueError(f"Evidence cell has content but no parsable link: {raw[:80]!r}")
     return items
 
 
-def strongest(kinds) -> str:
+def strongest(kinds: Iterable[str]) -> str:
     """Strongest evidence kind among `kinds` ('' if none)."""
     kinds = [k for k in kinds if k]
     return max(kinds, key=lambda k: EVIDENCE_RANK[k]) if kinds else ""
 
 
 # --- Registry ------------------------------------------------------------------------
+
 
 @dataclass
 class RegistryEntry:
@@ -219,36 +228,58 @@ class RegistryEntry:
         return sorted({e.repository for e in self.evidence if e.repository})
 
 
+Tables = dict[str, list[dict[str, str]]]
+Registry = dict[tuple[str, str], RegistryEntry]
+Check = tuple[str, str, str, bool]  # (check, expected, actual, ok)
+RefFn = Callable[[dict[str, str], int], str]
+
 # Snapshot column -> registry field, per source table
 MOBILE_FIELDS = {
-    "Category": "category", "Screen": "screen", "Component / Screen Trigger": "trigger",
-    "Description": "description", "Properties to Track": "properties",
-    "Property Notes": "property_notes", "Priority": "priority", "Owner": "owner",
-    "👑 ALL Projects & Initiatives": "project", "Source status": "source_status",
-    "Notes": "notes", "Historical classification": "historical_classification",
+    "Category": "category",
+    "Screen": "screen",
+    "Component / Screen Trigger": "trigger",
+    "Description": "description",
+    "Properties to Track": "properties",
+    "Property Notes": "property_notes",
+    "Priority": "priority",
+    "Owner": "owner",
+    "👑 ALL Projects & Initiatives": "project",
+    "Source status": "source_status",
+    "Notes": "notes",
+    "Historical classification": "historical_classification",
 }
 CATALOGUE_FIELDS = {
-    "Domain": "category", "Current data points": "properties", "Platform": "planned_platform",
-    "Delivery": "delivery", "Source status": "source_status", "Notes": "notes",
-    "Source": "plan_source", "Mixpanel event name(s)": "mixpanel_names",
-    "Mixpanel report": "mixpanel_report", "Production delivery": "production_delivery",
-    "Checked on": "checked_on", "Historical classification": "historical_classification",
+    "Domain": "category",
+    "Current data points": "properties",
+    "Platform": "planned_platform",
+    "Delivery": "delivery",
+    "Source status": "source_status",
+    "Notes": "notes",
+    "Source": "plan_source",
+    "Mixpanel event name(s)": "mixpanel_names",
+    "Mixpanel report": "mixpanel_report",
+    "Production delivery": "production_delivery",
+    "Checked on": "checked_on",
+    "Historical classification": "historical_classification",
 }
 
 
-def build_registry(tables: dict[str, list[dict[str, str]]]) -> dict[tuple[str, str], RegistryEntry]:
-    registry: dict[tuple[str, str], RegistryEntry] = {}
+def build_registry(tables: Tables) -> Registry:
+    registry: Registry = {}
 
-    def entries_for(name: str, evidence: list[Evidence], default_product: str | None):
+    def entries_for(
+        name: str, evidence: list[Evidence], default_product: str | None
+    ) -> Iterator[tuple[RegistryEntry, list[Evidence]]]:
         products = list(dict.fromkeys(e.product for e in evidence)) or (
-            [default_product] if default_product else [])
+            [default_product] if default_product else []
+        )
         if not products:
             raise ValueError(f"Cannot determine product for event {name!r}")
         for product in products:
             entry = registry.setdefault((name, product), RegistryEntry(name, product))
             yield entry, [e for e in evidence if e.product == product]
 
-    sources = (
+    sources: tuple[tuple[str, str, dict[str, str], RefFn], ...] = (
         (MOBILE, "Event Name", MOBILE_FIELDS, lambda r, n: f"{MOBILE}: {normalize_cell(r['ID'])}"),
         (CATALOGUE, "Event root", CATALOGUE_FIELDS, lambda r, n: f"{CATALOGUE}: row {n}"),
         (ADDITIONAL, "Event", {}, lambda r, n: f"Additional events: row {n}"),
@@ -263,8 +294,10 @@ def build_registry(tables: dict[str, list[dict[str, str]]]) -> dict[tuple[str, s
                 for e in own:
                     if e not in entry.evidence:
                         entry.evidence.append(e)
-                stated = normalize_cell(row.get("Current code evidence", "")
-                                        or row.get("Strongest current evidence", ""))
+                stated = normalize_cell(
+                    row.get("Current code evidence", "")
+                    or row.get("Strongest current evidence", "")
+                )
                 if stated:
                     entry.stated_evidence.append(stated)
                 for col, key in field_map.items():
@@ -276,46 +309,65 @@ def build_registry(tables: dict[str, list[dict[str, str]]]) -> dict[tuple[str, s
 
 # --- Validation against the numbers stated in the snapshot ----------------------------
 
+
 def stated_number(text: str, pattern: str) -> int | None:
     m = re.search(pattern, text)
     return int(m.group(1).replace(",", "")) if m else None
 
 
-def validate(text: str, tables, registry) -> list[tuple[str, str, str, bool]]:
+def validate(text: str, tables: Tables, registry: Registry) -> list[Check]:
     """Return (check, expected, actual, ok) tuples."""
-    checks = []
+    checks: list[Check] = []
 
-    def check(name, expected, actual):
+    def check(name: str, expected: int | None, actual: int) -> None:
         if expected is None:
             checks.append((name, "not stated", str(actual), True))
         else:
             checks.append((name, str(expected), str(actual), expected == actual))
 
-    check("Mobile App Events rows", stated_number(text, r"The (\d+) Mobile App Events rows"),
-          len(tables.get(MOBILE, [])))
-    check("Event Catalogue rows", stated_number(text, r"and (\d+) Event Catalogue rows"),
-          len(tables.get(CATALOGUE, [])))
-    check("Additional event rows", stated_number(text, r"rows 326[–-](\d+)\)"),
-          len(tables.get(ADDITIONAL, [])))
+    check(
+        "Mobile App Events rows",
+        stated_number(text, r"The (\d+) Mobile App Events rows"),
+        len(tables.get(MOBILE, [])),
+    )
+    check(
+        "Event Catalogue rows",
+        stated_number(text, r"and (\d+) Event Catalogue rows"),
+        len(tables.get(CATALOGUE, [])),
+    )
+    check(
+        "Additional event rows",
+        stated_number(text, r"rows 326[–-](\d+)\)"),
+        len(tables.get(ADDITIONAL, [])),
+    )
 
     # Historical evidence summary table
-    stated = {normalize_cell(r["Current evidence on historical rows"]).lower(): int(r["Rows"])
-              for r in tables.get("Scope and reading guide", [])
-              if "Current evidence on historical rows" in r}
-    actual = Counter(normalize_cell(r["Current code evidence"]).lower()
-                     for s in (MOBILE, CATALOGUE) for r in tables.get(s, []))
+    stated = {
+        normalize_cell(r["Current evidence on historical rows"]).lower(): int(r["Rows"])
+        for r in tables.get("Scope and reading guide", [])
+        if "Current evidence on historical rows" in r
+    }
+    actual = Counter(
+        normalize_cell(r["Current code evidence"]).lower()
+        for s in (MOBILE, CATALOGUE)
+        for r in tables.get(s, [])
+    )
     for kind, expected in stated.items():
         check(f"Historical rows with '{kind}'", expected, actual.get(kind, 0))
 
     # Distinct recorded event names and repository/event pairs
     all_evidence = [(name, e) for (name, _), entry in registry.items() for e in entry.evidence]
     recorded = [(name, e) for name, e in all_evidence if e.kind in RECORDED_KINDS]
-    check("Distinct event names with tracking call / generated emission",
-          stated_number(text, r"\*\*(\d[\d,]*) distinct event names"),
-          len({name for name, _ in recorded}))
-    check("Repository/event pairs with tracking call / generated emission",
-          stated_number(text, r"covering (\d[\d,]*) repository/event pairs"),
-          len({(name, e.repository) for name, e in recorded}))
+    check(
+        "Distinct event names with tracking call / generated emission",
+        stated_number(text, r"\*\*(\d[\d,]*) distinct event names"),
+        len({name for name, _ in recorded}),
+    )
+    check(
+        "Repository/event pairs with tracking call / generated emission",
+        stated_number(text, r"covering (\d[\d,]*) repository/event pairs"),
+        len({(name, e.repository) for name, e in recorded}),
+    )
 
     # Each historical row's stated evidence should match its strongest parsed link
     mismatches = 0
@@ -331,7 +383,7 @@ def validate(text: str, tables, registry) -> list[tuple[str, str, str, bool]]:
 
 # --- Workbook ------------------------------------------------------------------------
 
-REGISTRY_COLUMNS = [
+REGISTRY_COLUMNS: list[tuple[str, int, Callable[[RegistryEntry], str]]] = [
     # (header, width, getter)
     ("Event name", 38, lambda e: e.event_name),
     ("Product", 18, lambda e: e.product),
@@ -372,37 +424,87 @@ def evidence_text(cell: str) -> str:
     return "\n".join(f"{e.source} · {e.location} ({e.kind}) {e.url}" for e in items)
 
 
-def readme_rows(snapshot_title: str, source_file: str, checks) -> list[tuple[str, str]]:
+def readme_rows(
+    snapshot_title: str, source_file: str, checks: Sequence[Check]
+) -> list[tuple[str, str]]:
     rows = [
         ("Event Registry — source of truth for recorded events", ""),
         ("Snapshot", snapshot_title),
         ("Source file", source_file),
-        ("Generated by", "scripts/build_event_registry.py (re-run on each new snapshot; do not hand-edit generated sheets)"),
+        (
+            "Generated by",
+            "scripts/build_event_registry.py (re-run on each new snapshot; do not hand-edit generated sheets)",
+        ),
         ("", ""),
         ("SHEETS", ""),
-        ("Event Registry", "One row per event name × product. Main sheet: filter by product, platform or 'Recorded in code'."),
-        ("Ref – Mobile App Events", "Original 'Mobile App Events' table from the snapshot (RoaminRabbit eSIM planning rows)."),
-        ("Ref – Event Catalogue", "Original 'Event Catalogue' table from the snapshot (OtterWay planning rows)."),
-        ("Ref – Additional Events", "Original 'Additional event names found in current code' table."),
+        (
+            "Event Registry",
+            "One row per event name × product. Main sheet: filter by product, platform or 'Recorded in code'.",
+        ),
+        (
+            "Ref – Mobile App Events",
+            "Original 'Mobile App Events' table from the snapshot (RoaminRabbit eSIM planning rows).",
+        ),
+        (
+            "Ref – Event Catalogue",
+            "Original 'Event Catalogue' table from the snapshot (OtterWay planning rows).",
+        ),
+        (
+            "Ref – Additional Events",
+            "Original 'Additional event names found in current code' table.",
+        ),
         ("", ""),
         ("EVIDENCE LEVELS (strongest first)", ""),
         ("Tracking call", "Code calls the analytics tracker with this event name."),
-        ("Generated emission", "Name is built/emitted by generic code (e.g. *_started/_succeeded/_failed, backend outbox)."),
+        (
+            "Generated emission",
+            "Name is built/emitted by generic code (e.g. *_started/_succeeded/_failed, backend outbox).",
+        ),
         ("Declaration only", "Name is declared as a constant but no call site was found."),
         ("Export allowlist only", "Backend exporter allows the name; no client call found for it."),
         ("No match in current scan", "Planned event; name not found in the scanned code."),
-        ("Recorded in code", "Yes = at least one tracking call or generated emission in that product."),
-        ("Platform columns", "Strongest evidence per platform. Web = customer web + legacy web; Backend = eSIM / OtterWay backend."),
+        (
+            "Recorded in code",
+            "Yes = at least one tracking call or generated emission in that product.",
+        ),
+        (
+            "Platform columns",
+            "Strongest evidence per platform. Web = customer web + legacy web; Backend = eSIM / OtterWay backend.",
+        ),
         ("", ""),
         ("IMPORTANT CAVEATS (from the snapshot)", ""),
-        ("Static audit", "Evidence is a static source scan. Reachability, deployed build, production receipt, consent eligibility and ingestion are NOT verified."),
-        ("Properties", "Properties are the originally requested contract; not audited field-by-field against current payloads."),
-        ("Historical rows", "Planning columns (priority, owner, status…) are kept from the original plans; historical rows can share names."),
-        ("Dynamic families", "OtterWay iOS builds mutation outcomes with _started / _succeeded / _failed suffixes; the root is a family, not a literal event."),
-        ("Backend aliases", "OtterWay backend aliases successful operations to business names (see 'Exporter alias')."),
-        ("eSIM backend prefixes", "Payment, top-up and ready-to-install events get app_ or web_ prefixes by source platform; base name is the fallback."),
-        ("Customer web", "Defaults to Firebase; Mixpanel routing depends on provider settings. 'purchase' = checkout intent, not confirmed spend."),
-        ("Unresolved sites", "54 dynamic/forwarding call sites are outside the snapshot's tracking count."),
+        (
+            "Static audit",
+            "Evidence is a static source scan. Reachability, deployed build, production receipt, consent eligibility and ingestion are NOT verified.",
+        ),
+        (
+            "Properties",
+            "Properties are the originally requested contract; not audited field-by-field against current payloads.",
+        ),
+        (
+            "Historical rows",
+            "Planning columns (priority, owner, status…) are kept from the original plans; historical rows can share names.",
+        ),
+        (
+            "Dynamic families",
+            "OtterWay iOS builds mutation outcomes with _started / _succeeded / _failed suffixes; the root is a family, not a literal event.",
+        ),
+        (
+            "Backend aliases",
+            "OtterWay backend aliases successful operations to business names (see 'Exporter alias').",
+        ),
+        (
+            "eSIM backend prefixes",
+            "Payment, top-up and ready-to-install events get app_ or web_ prefixes by source platform; base name is the fallback.",
+        ),
+        (
+            "Customer web",
+            "Defaults to Firebase; Mixpanel routing depends on provider settings. 'purchase' = checkout intent, not confirmed spend.",
+        ),
+        (
+            "Unresolved sites",
+            "54 dynamic/forwarding call sites are outside the snapshot's tracking count.",
+        ),
         ("", ""),
         ("VALIDATION AGAINST SNAPSHOT", "Expected | Actual | OK"),
     ]
@@ -411,7 +513,14 @@ def readme_rows(snapshot_title: str, source_file: str, checks) -> list[tuple[str
     return rows
 
 
-def write_workbook(out: Path, snapshot_title: str, source_file: str, tables, registry, checks):
+def write_workbook(
+    out: Path,
+    snapshot_title: str,
+    source_file: str,
+    tables: Tables,
+    registry: Registry,
+    checks: Sequence[Check],
+) -> None:
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
@@ -424,7 +533,7 @@ def write_workbook(out: Path, snapshot_title: str, source_file: str, tables, reg
     top = Alignment(vertical="top")
     link_font = Font(color="0563C1", underline="single")
 
-    def style_header(ws, widths):
+    def style_header(ws: Worksheet, widths: Sequence[float]) -> None:
         for col, width in enumerate(widths, start=1):
             cell = ws.cell(row=1, column=col)
             cell.font, cell.fill, cell.alignment = header_font, header_fill, wrap
@@ -464,8 +573,11 @@ def write_workbook(out: Path, snapshot_title: str, source_file: str, tables, reg
     style_header(ws, [c[1] for c in REGISTRY_COLUMNS] + [c[1] for c in LINK_COLUMNS])
 
     # Reference sheets (original tables, evidence made readable)
-    for section, title in ((MOBILE, "Ref – Mobile App Events"), (CATALOGUE, "Ref – Event Catalogue"),
-                           (ADDITIONAL, "Ref – Additional Events")):
+    for section, title in (
+        (MOBILE, "Ref – Mobile App Events"),
+        (CATALOGUE, "Ref – Event Catalogue"),
+        (ADDITIONAL, "Ref – Additional Events"),
+    ):
         rows = tables.get(section, [])
         ws = wb.create_sheet(title)
         if not rows:
@@ -473,10 +585,17 @@ def write_workbook(out: Path, snapshot_title: str, source_file: str, tables, reg
         cols = list(rows[0].keys())
         ws.append(cols)
         for row in rows:
-            ws.append([
-                (evidence_text(row[c]) if c == "Repository evidence" else normalize_cell(row[c])) or None
-                for c in cols
-            ])
+            ws.append(
+                [
+                    (
+                        evidence_text(row[c])
+                        if c == "Repository evidence"
+                        else normalize_cell(row[c])
+                    )
+                    or None
+                    for c in cols
+                ]
+            )
         for row_cells in ws.iter_rows(min_row=2):
             for cell in row_cells:
                 cell.alignment = wrap
@@ -488,9 +607,14 @@ def write_workbook(out: Path, snapshot_title: str, source_file: str, tables, reg
 
 # --- CLI -----------------------------------------------------------------------------
 
-def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("snapshot", type=Path, help="Notion export (.md) of an Event Implementation Snapshot")
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument(
+        "snapshot", type=Path, help="Notion export (.md) of an Event Implementation Snapshot"
+    )
     parser.add_argument("--out", type=Path, help="Output .xlsx (default: next to the snapshot)")
     args = parser.parse_args(argv)
 
@@ -499,7 +623,8 @@ def main(argv=None) -> int:
     title = title_match.group(1).strip() if title_match else args.snapshot.stem
     date_match = re.search(r"\d{4}-\d{2}-\d{2}", title)
     out = args.out or args.snapshot.with_name(
-        f"event-registry-{date_match.group(0) if date_match else 'snapshot'}.xlsx")
+        f"event-registry-{date_match.group(0) if date_match else 'snapshot'}.xlsx"
+    )
 
     tables = parse_tables(text)
     missing = [s for s in REFERENCE_SECTIONS if not tables.get(s)]
@@ -513,7 +638,9 @@ def main(argv=None) -> int:
 
     recorded = sum(e.is_recorded for e in registry.values())
     print(f"Wrote {out}")
-    print(f"Registry rows: {len(registry)} (recorded in code: {recorded}, not recorded: {len(registry) - recorded})")
+    print(
+        f"Registry rows: {len(registry)} (recorded in code: {recorded}, not recorded: {len(registry) - recorded})"
+    )
     for name, expected, actual, ok in checks:
         print(f"  [{'OK' if ok else 'MISMATCH'}] {name}: expected {expected}, actual {actual}")
     return 0 if all(ok for *_, ok in checks) else 2

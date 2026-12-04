@@ -1,4 +1,12 @@
-# Python env & caches
+# --- Secrets & local config (JANGAN di-commit) ---------------------------------
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.claude/settings.local.json
+
+# --- Python ---------------------------------------------------------------------
 .venv/
 venv/
 __pycache__/
@@ -7,21 +15,28 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 .ipynb_checkpoints/
+.coverage
+htmlcov/
 *.egg-info/
+dist/
+build/
 
-# Secrets
-.env
-.env.*
-!.env.example
-*.pem
-*.key
+# --- Data lokal / output (semua data sintetis tetap tidak di-commit) ------------
+data/
+artifacts/
+*.parquet
+*.duckdb
+*.duckdb.wal
 
-# Local tooling
-.claude/settings.local.json
+# --- Dokumen internal (sementara tidak di-commit) -------------------------------
+docs/data-dictionary/
 
-# Generated output
-roaminrabbit-instagram-reel-pipeline-poc/output/
+# --- POC lama: repo git terpisah, akan dipindah keluar folder ini ----------------
+roaminrabbit-data-poc/
+roaminrabbit-instagram-reel-pipeline-poc/
 
-# OS / editor
-.DS_Store
+# --- Editor / OS ----------------------------------------------------------------
+.vscode/
 .idea/
+*.swp
+.DS_Store

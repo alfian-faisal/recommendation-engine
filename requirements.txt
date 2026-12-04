@@ -1,5 +1,0 @@
-# Versi dikunci sesuai yang lolos smoke test (2026-12-02)
-duckdb==2.0.1
-boto3==1.44.17
-confluent-kafka==2.16.2
-pyarrow==26.0.1

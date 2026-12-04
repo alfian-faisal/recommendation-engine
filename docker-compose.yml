@@ -1,17 +1,45 @@
 # Stack lokal: Kafka (OSS) + Floci (emulator S3/AWS) + app Python (DuckDB embedded)
 # Jalankan manual:  docker compose up -d
 # Atau otomatis lewat VS Code: "Dev Containers: Reopen in Container"
+#
+# Nilai env bisa di-override lewat file .env (lihat .env.example); tanpa .env dipakai
+# default di bawah (kredensial DUMMY untuk emulator, bukan kredensial asli).
+
+name: recommendation-engine
+
+# Env AWS yang sama untuk semua service yang bicara ke S3 (Floci / AWS asli)
+x-aws-env: &aws-env
+  AWS_ENDPOINT_URL: ${AWS_ENDPOINT_URL-http://floci:4566}   # kosongkan saat pindah ke AWS asli
+  AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-test}
+  AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-test}
+  AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
+
+# Bucket medallion + Iceberg catalog (dipakai app & init-iceberg)
+x-lake-env: &lake-env
+  S3_BUCKET_BRONZE: ${S3_BUCKET_BRONZE:-bronze}
+  S3_BUCKET_SILVER: ${S3_BUCKET_SILVER:-silver}
+  S3_BUCKET_GOLD: ${S3_BUCKET_GOLD:-gold}
+  S3_BUCKET_DATAMART: ${S3_BUCKET_DATAMART:-datamart}
+  ICEBERG_REST_URI: ${ICEBERG_REST_URI:-http://iceberg-rest:8181}
+  ICEBERG_WAREHOUSE: ${ICEBERG_WAREHOUSE:-s3://${S3_BUCKET_SILVER:-silver}/warehouse}
 
 services:
   # ---------------------------------------------------------------
   # Kafka resmi Apache, mode KRaft (tanpa Zookeeper), 1 node
   # ---------------------------------------------------------------
   kafka:
-    image: apache/kafka:3.9.0
+    # tag + digest: image tidak berubah diam-diam walau tag di-push ulang
+    image: apache/kafka:3.9.0@sha256:fbc7d7c428e3755cf36518d4976596002477e4c052d1f80b5b9eafd06d0fff2f
     container_name: kafka
     ports:
       - "127.0.0.1:9094:9094"   # hanya untuk akses dari laptop (host), tidak dibuka ke jaringan
     environment:
+      # Simpan log/topic/offset di volume kafka-data. Tanpa ini image apache/kafka menulis ke
+      # /tmp/kafka-logs DI DALAM container -> semua topic & offset hilang saat container
+      # dibuat ulang (volume kafka-data selama ini kosong).
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      # Cluster ID tetap: storage KRaft yang sudah diformat di volume dikenali lagi saat restart
+      CLUSTER_ID: CsTVGiwOU1aS0hlMRC3bkg
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
       # 3 listener: INTERNAL (antar-container), EXTERNAL (dari laptop), CONTROLLER (KRaft)
@@ -27,79 +55,231 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
-      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      # Sama seperti Confluent Cloud: topic TIDAK dibuat otomatis. Semua topic didefinisikan
+      # di infra/kafka/topics.txt dan dibuat oleh service init-kafka -> typo nama topic
+      # langsung ketahuan (UNKNOWN_TOPIC_OR_PART), bukan diam-diam membuat topic baru.
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      # Batasi heap JVM (default ±1 GB) supaya ramah RAM WSL2
+      KAFKA_HEAP_OPTS: "-Xms256m -Xmx512m"
     volumes:
       - kafka-data:/var/lib/kafka/data
     healthcheck:
       test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
-      interval: 10s
+      # Cek rapat (tiap 3 detik) hanya saat startup; setelah sehat cukup tiap 30 detik,
+      # karena tiap cek menyalakan JVM baru (berat).
+      start_period: 60s
+      start_interval: 3s
+      interval: 30s
       timeout: 10s
-      retries: 10
-      start_period: 15s
+      retries: 5
+    mem_limit: 1g
+    restart: unless-stopped
 
   # ---------------------------------------------------------------
   # Floci: emulator AWS (dipakai untuk S3)
   # ---------------------------------------------------------------
   floci:
-    image: floci/floci:latest   # sebaiknya pin ke versi tertentu kalau sudah stabil
+    image: floci/floci:2.6.0@sha256:8e4febf54c41f18b68d7970e81143fea68ed5f50c54688fae0f23a122587a7b5
     container_name: floci
     ports:
       - "127.0.0.1:4566:4566"  # hanya dari laptop, tidak dibuka ke jaringan: http://localhost:4566 (UI: /_floci/ui)
     environment:
-      FLOCI_DEFAULT_REGION: us-east-1
+      FLOCI_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
+      # Simpan state ke disk (default "memory" = hilang saat container dibuat ulang,
+      # sementara offset Kafka tetap -> state tidak konsisten).
+      FLOCI_STORAGE_MODE: persistent
+      FLOCI_STORAGE_PERSISTENT_PATH: /app/data
+      # Docker socket sengaja TIDAK di-mount (kita hanya butuh S3). Tanpa pengaturan di bawah
+      # Floci mencoba konek ke Docker tiap ±5 detik, memblokir event loop, dan memperlambat S3.
+      # - ECS & Lambda: matikan (reconciler-nya memanggil Docker saat startup)
+      # - Circuit breaker Docker: cek ulang ketersediaan Docker cukup tiap 1 jam
+      FLOCI_SERVICES_ECS_ENABLED: "false"
+      FLOCI_SERVICES_LAMBDA_ENABLED: "false"
+      FLOCI_DOCKER_BREAKER_PROBE_INTERVAL_SECONDS: "3600"
+    volumes:
+      - floci-data:/app/data
+    healthcheck:
+      # Image Floci minimal (tanpa curl/wget): cek port lewat bash /dev/tcp
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/4566"]
+      start_period: 30s
+      start_interval: 1s
+      interval: 30s
+      timeout: 5s
+      retries: 5
+    mem_limit: 512m
+    restart: unless-stopped
 
   # ---------------------------------------------------------------
-  # Sekali jalan: bikin bucket S3 di Floci, lalu selesai
+  # Sekali jalan: bikin/selaraskan topic Kafka (idempoten), lalu selesai
   # ---------------------------------------------------------------
-  init-s3:
-    image: amazon/aws-cli:latest
+  init-kafka:
+    image: apache/kafka:3.9.0@sha256:fbc7d7c428e3755cf36518d4976596002477e4c052d1f80b5b9eafd06d0fff2f
     depends_on:
-      floci:
-        condition: service_started
+      kafka:
+        condition: service_healthy
     environment:
-      AWS_ACCESS_KEY_ID: test
-      AWS_SECRET_ACCESS_KEY: test
-      AWS_DEFAULT_REGION: us-east-1
-      AWS_ENDPOINT_URL: http://floci:4566
-    entrypoint: ["/bin/sh", "-c"]
-    command:
-      - |
-        for i in $$(seq 1 30); do
-          aws s3 ls > /dev/null 2>&1 && break
-          echo "Menunggu Floci siap..."; sleep 1
-        done
-        aws s3 mb s3://raw-data   || true
-        aws s3 mb s3://curated    || true
-        echo "Bucket siap:"; aws s3 ls
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      TOPICS_FILE: /infra/kafka/topics.txt
+      KAFKA_HEAP_OPTS: "-Xmx256m"    # hanya untuk CLI kafka-topics.sh
+    volumes:
+      - ./infra/kafka:/infra/kafka:ro
+    entrypoint: ["sh", "/infra/kafka/create-topics.sh"]
+    mem_limit: 512m
     restart: "no"
 
   # ---------------------------------------------------------------
-  # App Python kamu (tempat VS Code + Claude Code "tinggal")
+  # Sekali jalan: bikin bucket S3 medallion di Floci (idempoten), lalu selesai
+  # ---------------------------------------------------------------
+  init-s3:
+    image: amazon/aws-cli:2.43.1@sha256:2de590534d04800079d89d571cd7721f7e4b17112e8775e4f7f1fc68609de6cc
+    depends_on:
+      floci:
+        condition: service_healthy
+    environment:
+      <<: *aws-env
+      # Medallion: bronze (raw) -> silver (Iceberg) -> gold (Iceberg) -> datamart (snapshot training)
+      BUCKETS: >-
+        ${S3_BUCKET_BRONZE:-bronze} ${S3_BUCKET_SILVER:-silver}
+        ${S3_BUCKET_GOLD:-gold} ${S3_BUCKET_DATAMART:-datamart}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        # Port terbuka belum tentu API siap: tunggu sampai S3 benar-benar menjawab
+        ok=0
+        for i in $$(seq 1 30); do
+          if aws s3api list-buckets > /dev/null 2>&1; then ok=1; break; fi
+          echo "Menunggu API S3 Floci siap... ($$i/30)"; sleep 1
+        done
+        [ "$$ok" = 1 ] || { echo "GAGAL: Floci tidak menjawab dalam 30 detik" >&2; exit 1; }
+        # Buat bucket hanya jika belum ada; error lain (bukan "sudah ada") -> gagal
+        for b in $$BUCKETS; do
+          if aws s3api head-bucket --bucket "$$b" > /dev/null 2>&1; then
+            echo "Bucket sudah ada: $$b"
+          else
+            aws s3api create-bucket --bucket "$$b" > /dev/null
+            echo "Bucket dibuat: $$b"
+          fi
+        done
+        echo "Bucket siap:"; aws s3 ls
+    mem_limit: 256m
+    restart: "no"
+
+  # ---------------------------------------------------------------
+  # Sekali jalan: siapkan izin volume catalog (image fixture berjalan non-root,
+  # volume baru dibuat milik root -> SQLite tidak bisa menulis tanpa ini)
+  # ---------------------------------------------------------------
+  init-catalog-volume:
+    image: amazon/aws-cli:2.43.1@sha256:2de590534d04800079d89d571cd7721f7e4b17112e8775e4f7f1fc68609de6cc
+    user: root
+    entrypoint: ["/bin/sh", "-c", "chmod 1777 /data && echo 'Volume catalog siap'"]
+    volumes:
+      - iceberg-catalog-data:/data
+    mem_limit: 64m
+    restart: "no"
+
+  # ---------------------------------------------------------------
+  # Iceberg REST catalog (pengganti Glue Data Catalog di prod).
+  # Metadata catalog: SQLite di volume iceberg-catalog-data.
+  # Data + metadata tabel: S3 (Floci), default di ICEBERG_WAREHOUSE.
+  # ---------------------------------------------------------------
+  iceberg-rest:
+    image: apache/iceberg-rest-fixture:1.10.1@sha256:f7d679d30ac9c640bdeb2c015dff533cd3c8f1c7d491ebcb5d436f9a42db1d6f
+    container_name: iceberg-rest
+    ports:
+      - "127.0.0.1:8181:8181"   # hanya dari laptop: http://localhost:8181/v1/config
+    environment:
+      CATALOG_WAREHOUSE: ${ICEBERG_WAREHOUSE:-s3://${S3_BUCKET_SILVER:-silver}/warehouse}
+      CATALOG_URI: jdbc:sqlite:file:/data/catalog.db
+      CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
+      CATALOG_S3_ENDPOINT: http://floci:4566
+      CATALOG_S3_PATH__STYLE__ACCESS: "true"
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-test}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-test}
+      AWS_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
+      # AWS SDK v2 terbaru selalu mengirim checksum CRC; sebagian emulator S3 menolaknya
+      AWS_REQUEST_CHECKSUM_CALCULATION: WHEN_REQUIRED
+      AWS_RESPONSE_CHECKSUM_VALIDATION: WHEN_REQUIRED
+    volumes:
+      - iceberg-catalog-data:/data
+    healthcheck:
+      # curl jika ada di image; jika tidak, cek port lewat bash /dev/tcp
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8181/v1/config > /dev/null 2>&1 || bash -c 'exec 3<>/dev/tcp/127.0.0.1/8181'"]
+      start_period: 60s
+      start_interval: 2s
+      interval: 30s
+      timeout: 5s
+      retries: 5
+    mem_limit: 768m
+    restart: unless-stopped
+    depends_on:
+      floci:
+        condition: service_healthy
+      init-s3:
+        condition: service_completed_successfully
+      init-catalog-volume:
+        condition: service_completed_successfully
+
+  # ---------------------------------------------------------------
+  # Sekali jalan: namespace silver/gold/datamart dengan location eksplisit (idempoten).
+  # Memakai image app (pyiceberg); kode diambil dari ./src (read-only).
+  # ---------------------------------------------------------------
+  init-iceberg:
+    image: recommendation-engine-app:dev
+    build:
+      context: .
+      dockerfile: Dockerfile
+    user: dev
+    working_dir: /workspace
+    command: ["python", "-m", "recsys.iceberg"]
+    environment:
+      <<: [*aws-env, *lake-env]
+    volumes:
+      - ./src:/workspace/src:ro
+    mem_limit: 512m
+    restart: "no"
+    depends_on:
+      iceberg-rest:
+        condition: service_healthy
+
+  # ---------------------------------------------------------------
+  # App Python (tempat VS Code + Claude Code "tinggal")
   # ---------------------------------------------------------------
   app:
+    image: recommendation-engine-app:dev
     build:
       context: .
       dockerfile: Dockerfile
     container_name: app
     command: sleep infinity     # biar container tetap hidup untuk devcontainer
+    user: dev                   # non-root, UID 1000 = user WSL
     working_dir: /workspace
     volumes:
       - .:/workspace:cached                 # kode di laptop = kode di container (edit langsung kepakai)
-      - claude-config:/root/.claude         # login Claude Code tetap tersimpan
+      - claude-config:/home/dev/.claude     # login & setting Claude Code tetap tersimpan
     environment:
-      KAFKA_BOOTSTRAP_SERVERS: kafka:9092   # BUKAN localhost
-      AWS_ENDPOINT_URL: http://floci:4566   # hapus variabel ini saat pindah ke AWS asli
-      AWS_ACCESS_KEY_ID: test
-      AWS_SECRET_ACCESS_KEY: test
-      AWS_DEFAULT_REGION: us-east-1
-      S3_BUCKET_RAW: raw-data
-      S3_BUCKET_CURATED: curated
+      <<: [*aws-env, *lake-env]
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}   # BUKAN localhost
+      MOCK_GEMINI: ${MOCK_GEMINI:-true}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      # Semua state Claude Code (termasuk .claude.json) masuk ke volume claude-config
+      CLAUDE_CONFIG_DIR: /home/dev/.claude
+      # CLI = binary bawaan extension (versi dipin di devcontainer.json); jangan update sendiri
+      DISABLE_AUTOUPDATER: "1"
+    # Sengaja TANPA mem_limit: VS Code server + Claude Code + DuckDB berjalan di sini,
+    # dan OOM-kill akan memutus sesi devcontainer. Batasi lewat .wslconfig jika perlu.
     depends_on:
       kafka:
         condition: service_healthy
+      init-kafka:
+        condition: service_completed_successfully
       init-s3:
+        condition: service_completed_successfully
+      init-iceberg:
         condition: service_completed_successfully
 
 volumes:
   kafka-data:
+  floci-data:
+  iceberg-catalog-data:
   claude-config:

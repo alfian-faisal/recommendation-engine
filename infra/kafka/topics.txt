@@ -1,0 +1,20 @@
+# Topic Kafka lokal, dibuat oleh service init-kafka (idempoten: --if-not-exists).
+# Harus sama dengan src/recsys/topics.py (dicek oleh tests/test_topics.py).
+#
+# Format: <nama> <partisi> <retention.ms>
+# - Key pesan = user_id, jadi urutan event per user terjaga dalam satu partisi.
+# - Satu topic per app berisi event mentah (event_type di payload), versi di nama (.v1)
+#   supaya perubahan schema yang tidak kompatibel bisa pindah ke .v2 tanpa merusak consumer.
+# - Tiap topic punya dead-letter topic (.dlq) sendiri: event invalid bisa dianalisis
+#   dan di-replay per sumber.
+# - Retention 7 hari (604800000 ms) untuk telemetry, 30 hari (2592000000 ms) untuk DLQ.
+
+telemetry.esim.v1        3  604800000
+telemetry.esim.v1.dlq    1  2592000000
+telemetry.travel.v1      3  604800000
+telemetry.travel.v1.dlq  1  2592000000
+telemetry.visa.v1        3  604800000
+telemetry.visa.v1.dlq    1  2592000000
+
+# Dipakai src/smoke_test.py (1 jam cukup)
+smoke-test               1  3600000

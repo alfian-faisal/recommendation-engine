@@ -1,0 +1,24 @@
+#!/bin/sh
+# Wrapper CLI Claude Code di dalam container.
+#
+# Extension VS Code "anthropic.claude-code" sudah membawa binary CLI sendiri
+# (resources/native-binary/claude, ±400 MB). Wrapper ini menjalankan binary itu, jadi:
+# - image tidak perlu menyimpan salinan kedua (hemat ±400 MB dan ±11 menit build),
+# - versi CLI di terminal selalu sama dengan versi extension (dipin di devcontainer.json).
+set -eu
+
+# Cari lewat glob (tanpa versi tertulis): VS Code stable & Insiders. Jika ada beberapa versi
+# terpasang (sisa upgrade), ambil versi tertinggi.
+bin="$(ls -d \
+  "$HOME"/.vscode-server/extensions/anthropic.claude-code-*/resources/native-binary/claude \
+  "$HOME"/.vscode-server-insiders/extensions/anthropic.claude-code-*/resources/native-binary/claude \
+  2>/dev/null | sort -V | tail -n 1 || true)"
+
+if [ -z "$bin" ] || [ ! -x "$bin" ]; then
+  echo "Claude Code CLI tidak ditemukan." >&2
+  echo "Buka folder ini lewat VS Code 'Dev Containers: Reopen in Container' supaya extension" >&2
+  echo "anthropic.claude-code (yang membawa CLI-nya) terpasang di container." >&2
+  exit 127
+fi
+
+exec "$bin" "$@"

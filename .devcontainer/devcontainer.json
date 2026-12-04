@@ -5,20 +5,42 @@
   "workspaceFolder": "/workspace",
 
   // Ikut nyalakan service lain saat container dibuka
-  "runServices": ["kafka", "floci", "init-s3", "app"],
+  "runServices": [
+    "kafka", "floci", "init-kafka", "init-s3",
+    "init-catalog-volume", "iceberg-rest", "init-iceberg", "app"
+  ],
 
   // Saat VS Code ditutup, container dimatikan (bukan dihapus)
   "shutdownAction": "stopCompose",
 
-  // Tidak memakai "features": Claude Code sudah dipasang di Dockerfile,
-  // supaya buka container tidak perlu download dari ghcr.io.
+  // User non-root (dibuat di Dockerfile, UID 1000 = user WSL)
+  "remoteUser": "dev",
+  "updateRemoteUserUID": true,
+
+  // Tidak memakai "features" (download dari ghcr.io sering timeout di jaringan kantor).
+  // CLI Claude Code di terminal = binary bawaan extension di bawah (lihat infra/app/claude).
 
   "customizations": {
     "vscode": {
       "extensions": [
-        "anthropic.claude-code",
-        "ms-python.python"
-      ]
+        // Versi dipin: binary CLI di terminal container ikut extension ini (infra/app/claude)
+        "anthropic.claude-code@2.1.335",
+        "ms-python.python",
+        "ms-python.mypy-type-checker",
+        "charliermarsh.ruff"
+      ],
+      "settings": {
+        // venv dari uv.lock ada di /opt/venv (bukan .venv milik host WSL)
+        "python.defaultInterpreterPath": "/opt/venv/bin/python",
+        "python.testing.pytestEnabled": true,
+        "mypy-type-checker.importStrategy": "fromEnvironment",
+        "ruff.importStrategy": "fromEnvironment",
+        "[python]": {
+          "editor.defaultFormatter": "charliermarsh.ruff",
+          "editor.formatOnSave": true,
+          "editor.codeActionsOnSave": { "source.organizeImports": "explicit" }
+        }
+      }
     }
   }
 

@@ -3,9 +3,12 @@ ARSITEKTUR INFRA LOKAL (DEV) - recommendation-engine
 
 1. TUJUAN
 ---------
-Meniru alur data production (Kafka -> S3 -> query engine) di laptop,
-supaya pipeline bisa dikembangkan dan dites tanpa akses ke AWS.
+Meniru alur data production (Kafka -> S3 -> Iceberg catalog -> query engine) di laptop,
+supaya pipeline bisa dikembangkan dan dites tanpa akses ke AWS / Confluent Cloud.
 Semua data yang dipakai di lokal adalah data dummy/sintetis.
+
+Status: Milestone 1 = infra lokal. Kontrak data, producer, consumer, dan transform
+medallion BELUM dibangun.
 
 
 2. GAMBARAN UMUM
@@ -14,61 +17,180 @@ Semua data yang dipakai di lokal adalah data dummy/sintetis.
   Laptop (Windows) -> WSL2 (Ubuntu) -> Docker Desktop
   VS Code terhubung ke container "app" lewat Dev Containers
 
-  +---------------------- Jaringan Docker: recommendation-engine_default ---------------------+
-  |                                                                                          |
-  |   +-----------------+   produce/consume   +-----------------+                            |
-  |   |      app        | ------------------> |     kafka       |  127.0.0.1:9094 (laptop)   |
-  |   | Python 3.12     |    kafka:9092       | Apache Kafka    |                            |
-  |   | + DuckDB        |                     | 3.9.0 (KRaft)   |                            |
-  |   | + Claude Code   |                     +-----------------+                            |
-  |   |                 |   tulis/baca S3     +-----------------+                            |
-  |   | /workspace      | ------------------> |     floci       |  127.0.0.1:4566 (laptop)   |
-  |   +-----------------+   floci:4566        | emulator S3/AWS |                            |
-  |                                           +-----------------+                            |
-  |                                                    ^                                     |
-  |                                           +-----------------+                            |
-  |                                           |    init-s3      |  sekali jalan, bikin       |
-  |                                           |    (aws-cli)    |  bucket lalu berhenti      |
-  |                                           +-----------------+                            |
-  +------------------------------------------------------------------------------------------+
+  +------------------------- Jaringan Docker: recommendation-engine_default -------------------------+
+  |                                                                                                  |
+  |  +--------------+  produce/consume  +--------------+                                             |
+  |  |     app      | ----------------> |    kafka     |  127.0.0.1:9094   <- init-kafka (topic)     |
+  |  | Python 3.12  |    kafka:9092     | 3.9.0 KRaft  |  vol: kafka-data                            |
+  |  | DuckDB       |                   +--------------+                                             |
+  |  | PyIceberg    |  baca/tulis S3    +--------------+                                             |
+  |  | /workspace   | ----------------> |    floci     |  127.0.0.1:4566   <- init-s3 (bucket)       |
+  |  +--------------+    floci:4566     |  emulator S3 |  vol: floci-data                            |
+  |         |                           +--------------+                                             |
+  |         |  REST (catalog)                  ^ data + metadata tabel (S3FileIO)                    |
+  |         v  iceberg-rest:8181               |                                                     |
+  |  +-------------------------------------------------+                                             |
+  |  | iceberg-rest (apache/iceberg-rest-fixture)      |  127.0.0.1:8181   <- init-iceberg (namespace)|
+  |  | catalog di SQLite, vol: iceberg-catalog-data    |                   <- init-catalog-volume    |
+  |  +-------------------------------------------------+                                             |
+  +--------------------------------------------------------------------------------------------------+
 
-  Alur data:  Kafka (event masuk) -> S3/Floci (simpan Parquet) -> DuckDB (query)
+  Alur data:  Kafka (event mentah) -> S3 bronze (Parquet/JSON)
+              -> Iceberg silver/gold (catalog REST, file di S3) -> DuckDB (query, ATTACH)
+
+  Urutan start (depends_on dengan condition):
+    floci (healthy) -> init-s3 ----------+
+    init-catalog-volume -----------------+-> iceberg-rest (healthy) -> init-iceberg -+
+    kafka (healthy) -> init-kafka ---------------------------------------------------+-> app
 
 
 3. KOMPONEN
 -----------
-- kafka    : Message broker, 1 node, mode KRaft (tanpa Zookeeper).
-             Data disimpan di volume "kafka-data" (tetap ada walau container dibuat ulang).
-- floci    : Emulator AWS, dipakai untuk S3. Pengganti S3 di prod.
-             Data TIDAK permanen (hilang kalau container dibuat ulang).
-- init-s3  : Container sekali jalan untuk membuat bucket "raw-data" dan "curated".
-- app      : Tempat kode Python berjalan dan tempat VS Code "tinggal" (devcontainer).
-             Berisi DuckDB (pengganti Athena), boto3, confluent-kafka, pyarrow,
-             dan Claude Code CLI. Folder project di-mount ke /workspace.
+- kafka      : Apache Kafka 3.9.0, 1 node, mode KRaft (tanpa Zookeeper).
+               KAFKA_LOG_DIRS=/var/lib/kafka/data -> topic, pesan & offset di volume
+               "kafka-data". Auto-create topic MATI (sama seperti Confluent Cloud).
+- floci      : Emulator AWS v2.6.0, dipakai untuk S3. FLOCI_STORAGE_MODE=persistent,
+               data di volume "floci-data". Layanan berbasis Docker (ECS/Lambda) dimatikan;
+               Docker socket tidak di-mount.
+- init-kafka : Sekali jalan (idempoten). Membuat/menyelaraskan topic dari
+               infra/kafka/topics.txt (lihat bagian 4).
+- init-s3    : Sekali jalan (idempoten). Membuat bucket bronze / silver / gold / datamart.
+- init-catalog-volume : Sekali jalan. Memberi izin tulis volume catalog (image fixture
+               berjalan non-root; volume baru dibuat milik root).
+- iceberg-rest : Iceberg REST catalog (apache/iceberg-rest-fixture 1.10.1). Metadata catalog
+               di SQLite (/data/catalog.db, volume "iceberg-catalog-data"); file tabel
+               (data + metadata Iceberg) di S3 Floci lewat S3FileIO. Warehouse default =
+               ICEBERG_WAREHOUSE (s3://silver/warehouse).
+               CATATAN: image ini adalah "test fixture" resmi Apache Iceberg, cocok untuk dev,
+               bukan untuk production.
+- init-iceberg : Sekali jalan (idempoten, image app + ./src read-only). Membuat namespace
+               silver / gold / datamart dengan location eksplisit (lihat bagian 5).
+- app        : Tempat kode Python berjalan dan tempat VS Code "tinggal" (devcontainer).
+               DuckDB (ekstensi httpfs/aws/iceberg/avro terpasang saat build), PyIceberg,
+               boto3, confluent-kafka, pyarrow, uv. User non-root "dev" (UID 1000).
+               Folder project di-mount ke /workspace; venv di /opt/venv.
+               Perintah "claude" menjalankan CLI bawaan extension VS Code (bagian 9).
 
 
-4. ALAMAT & PORT
+4. TOPIC & BUCKET
+-----------------
+  Topic (infra/kafka/topics.txt == src/recsys/topics.py, dicek pytest):
+    telemetry.esim.v1     3 partisi, retention 7 hari     + telemetry.esim.v1.dlq   (30 hari)
+    telemetry.travel.v1   3 partisi, retention 7 hari     + telemetry.travel.v1.dlq (30 hari)
+    telemetry.visa.v1     3 partisi, retention 7 hari     + telemetry.visa.v1.dlq   (30 hari)
+    smoke-test            1 partisi, retention 1 jam
+  - Key pesan = user_id (urutan event per user terjaga dalam satu partisi).
+  - Satu topic per app berisi event mentah; versi di nama (.v1) untuk perubahan schema
+    yang tidak kompatibel. Schema e-Visa masih ASUMSI SINTETIS.
+
+  Bucket medallion (nama bisa di-override lewat env S3_BUCKET_*):
+    bronze    raw Parquet/JSON apa adanya dari Kafka (BUKAN Iceberg)
+    silver    Iceberg: tervalidasi, dedup, bertipe
+    gold      Iceberg: fitur per user (join CIF / customer dimension)
+    datamart  Iceberg: snapshot training yang dipin
+
+
+5. ICEBERG CATALOG
+------------------
+  - Endpoint: ICEBERG_REST_URI (lokal http://iceberg-rest:8181, dari laptop localhost:8181).
+  - Warehouse default: ICEBERG_WAREHOUSE (default s3://silver/warehouse). Hanya dipakai
+    tabel di namespace tanpa location (yaitu namespace "smoke" milik smoke test).
+  - Setiap namespace medallion WAJIB punya location eksplisit, dibuat oleh init-iceberg:
+        silver   -> s3://silver/
+        gold     -> s3://gold/
+        datamart -> s3://datamart/
+    Namespace yang sudah ada dengan location berbeda -> init-iceberg GAGAL (tidak diubah
+    diam-diam, karena tabel lama tetap menunjuk lokasi lama). Solusi: scripts/reset.sh.
+  - Kode yang membuat tabel memakai recsys.iceberg.table_location(<location namespace>, <tabel>)
+    supaya tabel pasti berada di bawah location namespace-nya (di Glue: LocationUri database).
+  - Membaca dari DuckDB:
+        ATTACH 's3://silver/warehouse' AS lake
+            (TYPE iceberg, ENDPOINT 'http://iceberg-rest:8181', AUTHORIZATION_TYPE 'none');
+        SELECT * FROM lake.gold.<tabel>;
+    (butuh SECRET s3 untuk Floci; contoh lengkap di src/smoke_test.py)
+
+
+6. PERSISTENSI & RESET
+----------------------
+  Ketiga state berikut persisten dan SALING TERKAIT; kalau satu dihapus, hapus semuanya:
+    kafka-data            topic, pesan, offset consumer group
+    floci-data            bucket & objek S3 (termasuk file data/metadata tabel Iceberg)
+    iceberg-catalog-data  catalog Iceberg (pointer ke file metadata di S3)
+  Contoh inkonsistensi kalau hanya sebagian dihapus: catalog menunjuk file metadata yang
+  sudah tidak ada di S3, atau offset consumer sudah lewat dari data bronze yang hilang.
+
+  Riwayat: sebelum 2026-12-04 KEDUANYA tidak persisten. Floci memakai mode memory, dan
+  Kafka menulis ke /tmp/kafka-logs DI DALAM container (volume kafka-data selalu kosong)
+  karena KAFKA_LOG_DIRS belum diset. Sekarang keduanya persisten (sudah diuji dengan
+  recreate paksa: pesan, offset, dan objek S3 tetap ada).
+
+  ATURAN CLUSTER_ID (docker-compose.yml, service kafka):
+    CLUSTER_ID HANYA boleh diganti BERSAMAAN dengan menghapus volume kafka-data
+    (scripts/reset.sh). Storage KRaft di volume sudah diformat dengan cluster ID lama;
+    broker dengan ID berbeda akan menolak start ("Invalid cluster.id").
+
+  Reset ke kondisi kosong (dari WSL, minta konfirmasi sebelum menghapus volume):
+    scripts/reset.sh
+  Script: down -> hapus 3 volume di atas -> up -> verifikasi topic, namespace, smoke test.
+  Tidak menghapus claude-config (login Claude Code) dan volume VS Code.
+
+
+7. ALAMAT & PORT
 ----------------
-                      Dari dalam container      Dari laptop (WSL/Windows)
-  Kafka               kafka:9092                localhost:9094
-  Floci (S3)          http://floci:4566         http://localhost:4566 (UI: /_floci/ui)
+                      Dari dalam container           Dari laptop (WSL/Windows)
+  Kafka               kafka:9092                     localhost:9094
+  Floci (S3)          http://floci:4566              http://localhost:4566 (UI: /_floci/ui)
+  Iceberg REST        http://iceberg-rest:8181       http://localhost:8181/v1/config
 
   - Port hanya dibuka untuk 127.0.0.1 (tidak bisa diakses dari perangkat lain).
-  - Gotcha: dari dalam container JANGAN pakai "localhost" untuk Kafka/S3.
+  - Gotcha: dari dalam container JANGAN pakai "localhost" untuk Kafka/S3/catalog.
 
 
-5. FILE PENTING
+8. LOKAL vs PRODUCTION
+----------------------
+  Lokal                               Production
+  ---------------------------------   -----------------------------------------------------
+  Apache Kafka 3.9 (container)    ->  Confluent Kafka (Confluent Cloud) + Schema Registry
+  init-kafka + topics.txt         ->  Topic dibuat lewat IaC (auto-create mati di keduanya)
+  Transform Python (DuckDB /      ->  Confluent Flink SQL (Confluent Cloud). Logika ditulis
+  PyIceberg), SQL dicek sqlglot       sebagai SQL murni + dicek portabilitas ke Athena/Trino;
+                                      PORT ke dialek Confluent Flink SQL TETAP DIPERLUKAN saat
+                                      deploy. Confluent Tableflow: belum diputuskan.
+  Floci (emulator S3)             ->  Amazon S3
+  Iceberg REST fixture (SQLite)   ->  AWS Glue Data Catalog (endpoint Iceberg REST Glue)
+  DuckDB (embedded)               ->  Amazon Athena (engine Trino)
+  Model lokal (fase berikutnya)   ->  Amazon SageMaker (training + endpoint inference)
+  Gemini (MOCK_GEMINI=true)       ->  Gemini API asli (GEMINI_API_KEY dari secret manager)
+
+  Pindah ke AWS / Confluent Cloud cukup lewat env (JANGAN di-commit):
+    - kosongkan AWS_ENDPOINT_URL, pakai kredensial AWS asli (IAM role / SSO)
+    - KAFKA_BOOTSTRAP_SERVERS = bootstrap Confluent Cloud (+ SASL, diatur saat deploy)
+    - ICEBERG_REST_URI = endpoint Iceberg REST Glue (+ auth SigV4, diatur saat deploy)
+    - S3_BUCKET_* & ICEBERG_WAREHOUSE = nama bucket environment tsb.
+  Catatan: dialek DuckDB dan Athena/Trino mirip tapi tidak 100% sama (cek dengan sqlglot).
+
+
+9. FILE PENTING
 ---------------
-  docker-compose.yml               Definisi semua service (kafka, floci, init-s3, app)
-  Dockerfile                       Image "app": Python 3.12 + Claude Code + library Python
-  requirements.txt                 Library Python (versi dikunci)
+  docker-compose.yml               Semua service (bagian 3)
+  Dockerfile                       Image "app": Python 3.12 + uv + DuckDB ext
+  pyproject.toml / uv.lock         Dependency Python (lock versi + hash) + config ruff/mypy/pytest
+  .env.example                     Contoh env (salin ke .env; .env tidak di-commit)
+  .pre-commit-config.yaml          Hook ruff, mypy, deteksi private key, dll.
   .devcontainer/devcontainer.json  Konfigurasi VS Code Dev Containers
-  .dockerignore                    File yang tidak ikut dikirim ke build Docker
-  src/smoke_test.py                Tes end-to-end: Kafka -> S3 -> DuckDB
+  .dockerignore                    Whitelist build context
+  src/recsys/config.py             Baca env: Kafka, bucket, Iceberg, MOCK_GEMINI (+ validasi)
+  src/recsys/topics.py             Nama topic Kafka (kontrak)
+  src/recsys/iceberg.py            Koneksi catalog + namespace medallion (python -m recsys.iceberg)
+  src/smoke_test.py                Tes end-to-end (bagian 10)
+  infra/kafka/topics.txt           Daftar topic lokal (nama, partisi, retention)
+  infra/kafka/create-topics.sh     Script init-kafka (idempoten)
+  infra/app/claude                 Wrapper CLI Claude Code -> binary bawaan extension
+  scripts/reset.sh                 Reset stack ke kondisi kosong + verifikasi
 
 
-6. CARA MENJALANKAN
--------------------
+10. CARA MENJALANKAN
+--------------------
   Prasyarat: Docker Desktop menyala ("Engine running") SEBELUM membuka VS Code.
 
   Opsi A - VS Code:
@@ -76,31 +198,38 @@ Semua data yang dipakai di lokal adalah data dummy/sintetis.
     2. Ctrl+Shift+P -> "Dev Containers: Reopen in Container"
     3. Di terminal VS Code:  python src/smoke_test.py
 
-  Opsi B - terminal saja:
+  Opsi B - terminal WSL saja:
     docker compose up -d
     docker compose exec app python src/smoke_test.py
 
-  Hasil sukses:  "Semua komponen tersambung: Kafka -> Floci S3 -> DuckDB"
+  Smoke test:
+    [0/4] semua topic, 4 bucket, namespace silver/gold/datamart + location-nya
+    [1/4] Kafka produce/consume   [2/4] Parquet ke s3://bronze/smoke/
+    [3/4] DuckDB baca Parquet     [4/4] PyIceberg tulis 1 baris -> DuckDB ATTACH baca
+    Selalu bersih-bersih (juga saat gagal): purge tabel uji (entri catalog + file di S3),
+    hapus prefix smoke/ di bronze & di warehouse, lalu cek kedua prefix kosong.
+  Hasil sukses:  "Semua komponen tersambung: Kafka -> Floci S3 -> Iceberg catalog -> DuckDB"
 
 
-7. LOKAL vs PRODUCTION
-----------------------
-  Lokal                         Production (AWS)
-  Kafka (container)        ->   Kafka / MSK
-  Floci (emulator S3)      ->   Amazon S3
-  DuckDB (embedded)        ->   Amazon Athena
-
-  Pindah ke AWS: hapus AWS_ENDPOINT_URL, ganti KAFKA_BOOTSTRAP_SERVERS dan
-  kredensial AWS ke yang asli (lewat env/secret, JANGAN di-commit).
-  Catatan: query DuckDB dan Athena mirip tapi tidak 100% sama (dialek SQL berbeda).
-
-
-8. CATATAN / TROUBLESHOOTING
-----------------------------
-  - Claude Code dipasang di Dockerfile (bukan lewat "features" devcontainer)
-    karena download feature dari ghcr.io sering timeout di jaringan kantor.
-  - pip memakai timeout 120 detik + retry karena jaringan lambat.
+11. CATATAN / TROUBLESHOOTING
+-----------------------------
+  - Tidak memakai "features" devcontainer karena download dari ghcr.io sering timeout
+    di jaringan kantor. uv di-install dari PyPI dengan alasan yang sama.
+  - CLI Claude Code tidak dipasang di image: extension VS Code sudah membawa binary-nya
+    (±400 MB); infra/app/claude mencarinya lewat glob (tanpa versi tertulis) dan
+    menjalankannya. Upgrade = ganti versi extension di devcontainer.json.
+    Tanpa VS Code (docker compose exec), perintah "claude" tidak tersedia.
+  - Menambah topic: edit infra/kafka/topics.txt DAN src/recsys/topics.py (pytest mengecek
+    keduanya sama), lalu "docker compose up init-kafka". Partisi hanya bisa ditambah.
+  - Image di-pin dengan tag + digest. Untuk image baru: docker pull <image:tag>, lalu
+    docker image inspect --format '{{index .RepoDigests 0}}' <image:tag>, salin ke compose.
+  - pip/uv memakai timeout 120 detik + retry karena jaringan lambat.
+  - Menambah library: edit pyproject.toml -> "uv lock" -> Rebuild Container.
+  - Cek kualitas kode (di container):  ruff check . && ruff format --check . && mypy && pytest
+    Pasang hook git sekali:  uv run pre-commit install
   - Error "protocol not available" saat Reopen in Container:
     Docker Desktop belum siap saat VS Code dibuka. Tutup VS Code, jalankan
     "wsl --shutdown" di PowerShell, nyalakan Docker Desktop, lalu buka VS Code lagi.
-  - Ubah Dockerfile/requirements.txt -> "Dev Containers: Rebuild Container".
+  - Ubah Dockerfile/pyproject.toml/uv.lock -> "Dev Containers: Rebuild Container".
+  - init-iceberg gagal "location ... seharusnya ...": catalog lama tidak cocok dengan
+    konfigurasi bucket sekarang -> scripts/reset.sh.
